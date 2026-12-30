@@ -1,0 +1,310 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- identity ----------
+    function uid() { return request.auth.uid; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function active() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && me().isActive == true;
+    }
+    function isSuper() { return active() && me().role == 'superAdmin'; }
+    function isPatient() { return active() && me().role == 'patient'; }
+    function hospital(h) { return get(/databases/$(database)/documents/hospitals/$(h)).data; }
+    function isAdminOf(h) {
+      return active() && me().role == 'hospitalAdmin' && me().hospitalId == h && hospital(h).isActive == true;
+    }
+    function isDoctorOf(h) {
+      return active() && me().role == 'doctor' && me().hospitalId == h && hospital(h).isActive == true;
+    }
+    function isStaffOf(h) { return active() && me().hospitalId == h; }
+
+    // ---------- helpers ----------
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function unchanged(key) { return request.resource.data[key] == resource.data[key]; }
+    function branchOf(id) { return get(/databases/$(database)/documents/branches/$(id)).data; }
+    function branchesBelong(ids, h) {
+      return ids.size() >= 1 && ids.size() <= 5
+        && branchOf(ids[0]).hospitalId == h
+        && (ids.size() < 2 || branchOf(ids[1]).hospitalId == h)
+        && (ids.size() < 3 || branchOf(ids[2]).hospitalId == h)
+        && (ids.size() < 4 || branchOf(ids[3]).hospitalId == h)
+        && (ids.size() < 5 || branchOf(ids[4]).hospitalId == h);
+    }
+
+    // ---------- users ----------
+    match /users/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow read: if isSuper();
+      allow read: if resource.data.role == 'doctor' && isAdminOf(resource.data.hospitalId);
+
+      // Public sign-up can only ever create a patient.
+      allow create: if request.auth != null && uid() == userId
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'city', 'role',
+             'hospitalId', 'assignedBranchIds', 'isActive', 'createdAt', 'updatedAt'])
+        && request.resource.data.uid == userId
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role == 'patient'
+        && request.resource.data.hospitalId == null
+        && request.resource.data.assignedBranchIds.size() == 0
+        && request.resource.data.isActive == true;
+
+      // Only the super admin makes hospital admins.
+      allow create: if isSuper()
+        && request.resource.data.uid == userId
+        && request.resource.data.role == 'hospitalAdmin'
+        && exists(/databases/$(database)/documents/hospitals/$(request.resource.data.hospitalId));
+
+      // Hospital admins make doctors for their own hospital.
+      allow create: if request.resource.data.role == 'doctor'
+        && request.resource.data.uid == userId
+        && isAdminOf(request.resource.data.hospitalId);
+
+      // Self-service: never role, hospitalId, branches or isActive.
+      allow update: if active() && uid() == userId
+        && changedOnly(['name', 'phone', 'city', 'updatedAt']);
+      allow update: if isSuper() && resource.data.role == 'hospitalAdmin'
+        && changedOnly(['name', 'phone', 'hospitalId', 'isActive', 'updatedAt']);
+      allow update: if isSuper() && resource.data.role in ['doctor', 'patient']
+        && changedOnly(['name', 'phone', 'city', 'isActive', 'updatedAt']);
+      allow update: if resource.data.role == 'doctor' && isAdminOf(resource.data.hospitalId)
+        && changedOnly(['name', 'phone', 'assignedBranchIds', 'isActive', 'updatedAt']);
+
+      // Super admin deletes any non-superAdmin profile; hospital admin deletes own doctors.
+      allow delete: if isSuper() && userId != uid() && resource.data.role != 'superAdmin';
+      allow delete: if resource.data.role == 'doctor' && isAdminOf(resource.data.hospitalId);
+    }
+
+    // ---------- catalog ----------
+    match /hospitals/{hospitalId} {
+      allow read: if isSuper() || isPatient();
+      allow read: if isStaffOf(hospitalId);
+      allow create: if isSuper() && request.resource.data.createdBy == uid();
+      allow update: if isSuper() && unchanged('createdBy');
+      allow update: if isAdminOf(hospitalId)
+        && changedOnly(['description', 'logoUrl', 'email', 'phone', 'address', 'city', 'state', 'country',
+             'autoConfirm', 'doctorsCanDecide', 'doctorsManageSchedule', 'cancelCutoffHours', 'updatedAt']);
+    }
+
+    match /branches/{branchId} {
+      allow read: if isSuper() || isPatient();
+      allow read: if isStaffOf(resource.data.hospitalId);
+      allow create: if (isSuper() || isAdminOf(request.resource.data.hospitalId))
+        && exists(/databases/$(database)/documents/hospitals/$(request.resource.data.hospitalId));
+      allow update: if (isSuper() || isAdminOf(resource.data.hospitalId)) && unchanged('hospitalId');
+    }
+
+    match /departments/{departmentId} {
+      allow read: if isSuper() || isPatient();
+      allow read: if isStaffOf(resource.data.hospitalId);
+      allow create: if (isSuper() || isAdminOf(request.resource.data.hospitalId))
+        && branchOf(request.resource.data.branchId).hospitalId == request.resource.data.hospitalId;
+      allow update: if (isSuper() || isAdminOf(resource.data.hospitalId)) && unchanged('hospitalId')
+        && branchOf(request.resource.data.branchId).hospitalId == resource.data.hospitalId;
+    }
+
+    match /doctors/{doctorId} {
+      allow read: if isSuper() || isPatient();
+      allow read: if isStaffOf(resource.data.hospitalId);
+      allow create: if isAdminOf(request.resource.data.hospitalId)
+        && request.resource.data.uid == doctorId
+        && getAfter(/databases/$(database)/documents/users/$(doctorId)).data.role == 'doctor'
+        && getAfter(/databases/$(database)/documents/users/$(doctorId)).data.hospitalId == request.resource.data.hospitalId
+        && branchesBelong(request.resource.data.branchIds, request.resource.data.hospitalId);
+      allow update: if isSuper() && unchanged('hospitalId') && unchanged('uid');
+      allow update: if isAdminOf(resource.data.hospitalId) && unchanged('hospitalId') && unchanged('uid')
+        && branchesBelong(request.resource.data.branchIds, resource.data.hospitalId);
+      allow update: if uid() == doctorId && isDoctorOf(resource.data.hospitalId)
+        && changedOnly(['qualification', 'experience', 'profileImageUrl', 'isOnDuty', 'updatedAt']);
+      allow delete: if isSuper() || isAdminOf(resource.data.hospitalId);
+    }
+
+    function validSchedule(s) {
+      let doctor = get(/databases/$(database)/documents/doctors/$(s.doctorId)).data;
+      return doctor.hospitalId == s.hospitalId
+        && s.branchId in doctor.branchIds
+        && s.startMinute is int && s.endMinute is int
+        && s.startMinute >= 0 && s.endMinute <= 1440 && s.startMinute < s.endMinute
+        && s.slotDuration is int && s.slotDuration >= 5 && s.slotDuration <= 240
+        && s.maxPatientsPerSlot is int && s.maxPatientsPerSlot >= 1 && s.maxPatientsPerSlot <= 20;
+    }
+    match /schedules/{scheduleId} {
+      allow read: if isSuper() || isPatient();
+      allow read: if isStaffOf(resource.data.hospitalId);
+      allow create: if isAdminOf(request.resource.data.hospitalId) && validSchedule(request.resource.data);
+      allow update: if isAdminOf(resource.data.hospitalId) && unchanged('hospitalId')
+        && validSchedule(request.resource.data);
+      allow create: if request.resource.data.doctorId == uid() && isDoctorOf(request.resource.data.hospitalId)
+        && hospital(request.resource.data.hospitalId).doctorsManageSchedule == true
+        && validSchedule(request.resource.data);
+      allow update: if resource.data.doctorId == uid() && isDoctorOf(resource.data.hospitalId)
+        && hospital(resource.data.hospitalId).doctorsManageSchedule == true
+        && unchanged('hospitalId') && unchanged('doctorId')
+        && (changedOnly(['isActive', 'updatedAt']) || validSchedule(request.resource.data));
+    }
+
+    // ---------- appointments ----------
+    function slotLockPath(id) { return /databases/$(database)/documents/slotLocks/$(id); }
+    function patientLockPath(id) { return /databases/$(database)/documents/patientLocks/$(id); }
+    function apptPath(id) { return /databases/$(database)/documents/appointments/$(id); }
+
+    // Is the chosen time really part of an active schedule of this doctor?
+    function onSchedule(a, offset) {
+      let s = get(/databases/$(database)/documents/schedules/$(a.scheduleId)).data;
+      let local = a.startAt + duration.value(offset, 'm');
+      return s.isActive == true
+        && s.doctorId == a.doctorId && s.branchId == a.branchId && s.hospitalId == a.hospitalId
+        && local.year() * 10000 + local.month() * 100 + local.day() == a.dayKey
+        && local.hours() * 60 + local.minutes() == a.minute
+        && local.seconds() == 0
+        && (s.dayKey == a.dayKey || (s.dayKey == 0 && local.dayOfWeek() in s.weekdays))
+        && a.minute >= s.startMinute && a.minute + s.slotDuration <= s.endMinute
+        && (a.minute - s.startMinute) % s.slotDuration == 0
+        && a.seat is int && a.seat >= 0 && a.seat < s.maxPatientsPerSlot;
+    }
+
+    function validParties(a) {
+      let h = hospital(a.hospitalId);
+      let b = branchOf(a.branchId);
+      let d = get(/databases/$(database)/documents/doctors/$(a.doctorId)).data;
+      return h.isActive == true && a.hospitalName == h.name
+        && b.isActive == true && b.hospitalId == a.hospitalId && a.branchName == b.name
+        && d.isActive == true && (!('isOnDuty' in d) || d.isOnDuty == true)
+        && d.hospitalId == a.hospitalId && a.branchId in d.branchIds
+        && a.doctorName == d.name
+        && a.status == (h.autoConfirm == true ? 'confirmed' : 'pending')
+        && onSchedule(a, ('utcOffsetMinutes' in b ? b.utcOffsetMinutes : 330));
+    }
+
+    function locksTaken(a, id) {
+      return a.slotLockId == a.doctorId + '_' + string(a.dayKey) + '_' + string(a.minute) + '_' + string(a.seat)
+        && a.patientLockId == a.patientId + '_' + string(a.dayKey) + '_' + string(a.minute)
+        && getAfter(slotLockPath(a.slotLockId)).data.appointmentId == id
+        && getAfter(patientLockPath(a.patientLockId)).data.appointmentId == id;
+    }
+
+    function freesLocks() {
+      return !existsAfter(slotLockPath(resource.data.slotLockId))
+        && !existsAfter(patientLockPath(resource.data.patientLockId));
+    }
+
+    function statusOnly() { return changedOnly(['status', 'updatedAt']); }
+
+    match /appointments/{appointmentId} {
+      allow read: if active() && resource.data.patientId == uid();
+      allow read: if isSuper();
+      allow read: if isAdminOf(resource.data.hospitalId);
+      allow read: if resource.data.doctorId == uid() && isDoctorOf(resource.data.hospitalId);
+
+      allow create: if isPatient()
+        && request.resource.data.keys().hasOnly(['patientId', 'patientName', 'hospitalId', 'hospitalName',
+             'branchId', 'branchName', 'doctorId', 'doctorName', 'departmentId', 'scheduleId', 'dayKey',
+             'minute', 'seat', 'startAt', 'appointmentDate', 'timeSlot', 'appointmentType', 'reason',
+             'status', 'slotLockId', 'patientLockId', 'createdAt', 'updatedAt'])
+        && request.resource.data.patientId == uid()
+        && request.resource.data.patientName == me().name
+        && request.resource.data.startAt > request.time
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 500
+        && validParties(request.resource.data)
+        && locksTaken(request.resource.data, appointmentId);
+
+      // Patient cancels, respecting the hospital's cut-off.
+      allow update: if isPatient() && resource.data.patientId == uid() && statusOnly()
+        && request.resource.data.status == 'cancelled'
+        && resource.data.status in ['pending', 'confirmed']
+        && resource.data.startAt > request.time + duration.value(hospital(resource.data.hospitalId).cancelCutoffHours, 'h')
+        && freesLocks();
+
+      // Hospital admin decisions.
+      allow update: if isAdminOf(resource.data.hospitalId) && statusOnly()
+        && ((resource.data.status == 'pending' && request.resource.data.status == 'confirmed')
+          || (((resource.data.status == 'pending' && request.resource.data.status == 'rejected')
+            || (resource.data.status in ['pending', 'confirmed'] && request.resource.data.status == 'cancelled'))
+            && freesLocks()));
+
+      // Doctor approves / rejects when the hospital allows it.
+      allow update: if resource.data.doctorId == uid() && isDoctorOf(resource.data.hospitalId) && statusOnly()
+        && hospital(resource.data.hospitalId).doctorsCanDecide == true
+        && resource.data.status == 'pending'
+        && (request.resource.data.status == 'confirmed'
+          || (request.resource.data.status == 'rejected' && freesLocks()));
+
+      // Completion requires a prescription in the same batch.
+      allow update: if resource.data.doctorId == uid() && isDoctorOf(resource.data.hospitalId) && statusOnly()
+        && resource.data.status == 'confirmed'
+        && request.resource.data.status == 'completed'
+        && existsAfter(/databases/$(database)/documents/prescriptions/$(appointmentId));
+    }
+
+    // One document per booked seat. No update rule, so a seat cannot be taken twice.
+    match /slotLocks/{lockId} {
+      allow read: if isSuper() || isPatient();
+      allow read: if isStaffOf(resource.data.hospitalId);
+      allow create: if isPatient()
+        && !exists(apptPath(request.resource.data.appointmentId))
+        && getAfter(apptPath(request.resource.data.appointmentId)).data.slotLockId == lockId
+        && getAfter(apptPath(request.resource.data.appointmentId)).data.patientId == uid()
+        && request.resource.data.hospitalId == getAfter(apptPath(request.resource.data.appointmentId)).data.hospitalId
+        && request.resource.data.doctorId == getAfter(apptPath(request.resource.data.appointmentId)).data.doctorId
+        && request.resource.data.dayKey == getAfter(apptPath(request.resource.data.appointmentId)).data.dayKey
+        && request.resource.data.minute == getAfter(apptPath(request.resource.data.appointmentId)).data.minute;
+      allow delete: if active()
+        && getAfter(apptPath(resource.data.appointmentId)).data.status in ['cancelled', 'rejected'];
+    }
+
+    match /patientLocks/{lockId} {
+      allow get: if isPatient() && (resource == null || resource.data.patientId == uid());
+      allow create: if isPatient()
+        && request.resource.data.patientId == uid()
+        && !exists(apptPath(request.resource.data.appointmentId))
+        && getAfter(apptPath(request.resource.data.appointmentId)).data.patientLockId == lockId
+        && getAfter(apptPath(request.resource.data.appointmentId)).data.patientId == uid();
+      allow delete: if active()
+        && getAfter(apptPath(resource.data.appointmentId)).data.status in ['cancelled', 'rejected'];
+    }
+
+    // ---------- medical records: patient and treating doctor only ----------
+    match /prescriptions/{prescriptionId} {
+      allow read: if active() && resource.data.patientId == uid();
+      allow read: if resource.data.doctorId == uid() && isDoctorOf(resource.data.hospitalId);
+      allow create: if get(apptPath(prescriptionId)).data.doctorId == uid()
+        && isDoctorOf(get(apptPath(prescriptionId)).data.hospitalId)
+        && get(apptPath(prescriptionId)).data.status == 'confirmed'
+        && getAfter(apptPath(prescriptionId)).data.status == 'completed'
+        && request.resource.data.appointmentId == prescriptionId
+        && request.resource.data.doctorId == uid()
+        && request.resource.data.patientId == get(apptPath(prescriptionId)).data.patientId
+        && request.resource.data.hospitalId == get(apptPath(prescriptionId)).data.hospitalId
+        && request.resource.data.branchId == get(apptPath(prescriptionId)).data.branchId;
+    }
+
+    // ---------- notifications ----------
+    function mayNotify(n) {
+      let a = get(apptPath(n.referenceId)).data;
+      return n.userId in [a.patientId, a.doctorId] && n.userId != uid()
+        && n.hospitalId == a.hospitalId
+        && (uid() in [a.patientId, a.doctorId] || isAdminOf(a.hospitalId));
+    }
+    match /notifications/{notificationId} {
+      allow read: if active() && resource.data.userId == uid();
+      allow create: if active() && request.resource.data.isRead == false
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message.size() <= 300
+        && mayNotify(request.resource.data);
+      allow update: if active() && resource.data.userId == uid() && changedOnly(['isRead']);
+    }
+
+    // ---------- audit: append only ----------
+    match /auditLogs/{logId} {
+      allow read: if isSuper();
+      allow create: if request.resource.data.actorUid == uid()
+        && request.resource.data.timestamp == request.time
+        && (isSuper() || isAdminOf(request.resource.data.hospitalId))
+        && request.resource.data.actorRole == me().role;
+    }
+  }
+}

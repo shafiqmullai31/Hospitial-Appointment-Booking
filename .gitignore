@@ -1,0 +1,8 @@
+.dart_tool/
+build/
+.flutter-plugins*
+node_modules/
+*.log
+.env
+serviceAccount*.json
+*-firebase-adminsdk-*.json
